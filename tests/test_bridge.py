@@ -34,6 +34,13 @@ def _make_worker(tmp_config_dir, sample_config):
     worker._hub_id = TEST_HUB_ID
     worker._logger = logging.getLogger("test.worker")
     worker._initialized = True
+    worker._failed = False
+    worker._stopped = False
+    worker._clock_ok = False
+    worker._reinit_requested = False
+    worker._last_reinit_at = 0.0
+    worker._sync_grace_deadline = None
+    worker._clock_recovery_exhausted = False
     worker._keypad_command_topics = {}
     worker._keypad_pin_capture = {}
     worker._chime_subscribed = set()
@@ -946,6 +953,12 @@ def test_reconnect_remote_stops_old_and_opens_new(tmp_config_dir, sample_config)
     worker._logger = logging.getLogger("test.worker")
     worker._initialized = True
     worker._failed = False
+    worker._stopped = False
+    worker._clock_ok = False
+    worker._reinit_requested = False
+    worker._last_reinit_at = 0.0
+    worker._sync_grace_deadline = None
+    worker._clock_recovery_exhausted = False
     worker._dongle = old_dongle
     worker._transport = None
     worker._remote_id = "remote-uuid"
@@ -957,6 +970,8 @@ def test_reconnect_remote_stops_old_and_opens_new(tmp_config_dir, sample_config)
     worker._auto_add_warned = set()
     worker._scan_topic = ""
     worker._remove_topic = ""
+    worker._paired_macs = []
+    worker._on_ownership_transfer = None
 
     new_transport = MagicMock(spec=RemoteTransport)
     new_transport.remote_id = "remote-uuid"
@@ -968,10 +983,13 @@ def test_reconnect_remote_stops_old_and_opens_new(tmp_config_dir, sample_config)
     new_dongle.mac = TEST_DONGLE_MAC
     new_dongle.version = "v1"
     new_dongle.list.return_value = []
+    new_dongle.clock_synced = False
 
     registry_mock = MagicMock()
     registry_mock.sensors = {}
     registry_mock.state = {}
+    registry_mock.macs_owned_by = MagicMock(return_value=[])
+    worker._registry = registry_mock
 
     with patch("dongle_protocol.Dongle", return_value=new_dongle):
         with patch("sensors.SensorRegistry", return_value=registry_mock):
@@ -1344,7 +1362,7 @@ def _make_bridge_for_counts(sample_config):
     return bridge
 
 
-def _mock_worker(failed=False, stopped=False, remote_id=None, paired_macs=None):
+def _mock_worker(failed=False, stopped=False, remote_id=None, paired_macs=None, clock_recovery_exhausted=False):
     from unittest.mock import MagicMock
 
     w = MagicMock()
@@ -1352,6 +1370,7 @@ def _mock_worker(failed=False, stopped=False, remote_id=None, paired_macs=None):
     w._stopped = stopped
     w._remote_id = remote_id
     w._paired_macs = paired_macs or []
+    w.clock_recovery_exhausted = clock_recovery_exhausted
     return w
 
 
@@ -3035,3 +3054,143 @@ def test_remote_health_per_remote_isolation(tmp_config_dir, sample_config):
     published = {c.args[0]: c.args[1] for c in bridge._gateway.publish.call_args_list}
     assert published["wyzesense2mqtt/remote/r1/health"] == "degraded"
     assert "wyzesense2mqtt/remote/r2/health" not in published
+
+
+# ---------------------------------------------------------------------------
+# Clock-sync recovery — soft reinit, grace window, health escalation
+# ---------------------------------------------------------------------------
+
+
+def test_clock_synced_message_latches_clock_ok(tmp_config_dir, sample_config):
+    from dongle_protocol import MSG_CLOCK_SYNCED
+
+    worker = _make_worker(tmp_config_dir, sample_config)
+    worker._sync_grace_deadline = time.time() + 60
+    worker._reinit_requested = True
+
+    worker._on_dongle_event(worker._dongle, MSG_CLOCK_SYNCED)
+
+    assert worker._clock_ok is True
+    assert worker._sync_grace_deadline is None
+    assert worker._reinit_requested is False
+
+
+def test_startup_not_yet_synced_does_not_request_reinit(tmp_config_dir, sample_config):
+    from dongle_protocol import MSG_CLOCK_NOT_YET_SYNCED
+
+    worker = _make_worker(tmp_config_dir, sample_config)
+    worker._on_dongle_event(worker._dongle, MSG_CLOCK_NOT_YET_SYNCED)
+
+    assert worker._reinit_requested is False
+    assert worker._clock_recovery_exhausted is False
+
+
+def test_sync_lost_requests_reinit(tmp_config_dir, sample_config):
+    from dongle_protocol import MSG_CLOCK_SYNC_LOST
+
+    worker = _make_worker(tmp_config_dir, sample_config)
+    worker._clock_ok = True
+
+    worker._on_dongle_event(worker._dongle, MSG_CLOCK_SYNC_LOST)
+
+    assert worker._clock_ok is False
+    assert worker._reinit_requested is True
+
+
+def test_zero_timestamp_event_after_clock_ok_requests_reinit(tmp_config_dir, sample_config):
+    worker = _make_worker(tmp_config_dir, sample_config)
+    worker._clock_ok = True
+    worker._registry.sensors = {"AAAAAAAA": {"sensor_type": "switch", "name": "Door"}}
+    worker._registry.state = {"AAAAAAAA": {"last_seen": time.time() - 10, "online": True, "dongle": TEST_DONGLE_MAC}}
+    worker._registry.update_sensor_type = MagicMock(return_value=False)
+
+    event = _make_event(mac="AAAAAAAA")
+    event.timestamp = 0  # _make_event treats 0 as missing; set explicitly
+    worker._on_dongle_event(worker._dongle, event)
+
+    assert worker._reinit_requested is True
+    # last_seen must not be overwritten with 0
+    assert worker._registry.state["AAAAAAAA"]["last_seen"] > 0
+
+
+def test_reinit_dongle_stops_and_reopens(tmp_config_dir, sample_config):
+    from unittest.mock import patch
+
+    from bridge import SYNC_GRACE_SECONDS
+
+    worker = _make_worker(tmp_config_dir, sample_config)
+    old = worker._dongle
+    new_dongle = MagicMock()
+    new_dongle.mac = TEST_DONGLE_MAC
+    new_dongle.version = "v1"
+    new_dongle.list.return_value = []
+    new_dongle.clock_synced = False
+
+    with patch.object(worker, "_open_dongle", side_effect=lambda: setattr(worker, "_dongle", new_dongle)):
+        with patch.object(worker, "_init_sensors") as init_sensors:
+            worker.reinit_dongle()
+
+    old.stop.assert_called_once()
+    init_sensors.assert_called_once_with(wait=False)
+    assert worker._dongle is new_dongle
+    assert worker._clock_ok is False
+    assert worker._sync_grace_deadline is not None
+    assert worker._sync_grace_deadline > time.time()
+    assert worker._sync_grace_deadline <= time.time() + SYNC_GRACE_SECONDS + 1
+
+
+def test_reinit_respects_cooldown(tmp_config_dir, sample_config):
+    worker = _make_worker(tmp_config_dir, sample_config)
+    worker._last_reinit_at = time.time()
+    old = worker._dongle
+
+    worker.reinit_dongle()
+
+    old.stop.assert_not_called()
+    assert worker._reinit_requested is True  # re-armed for later
+
+
+def test_process_recovery_escalates_when_grace_expires(tmp_config_dir, sample_config):
+    worker = _make_worker(tmp_config_dir, sample_config)
+    worker._clock_ok = False
+    worker._sync_grace_deadline = time.time() - 1
+    worker._dongle.clock_synced = False
+
+    worker.process_recovery()
+
+    assert worker._clock_recovery_exhausted is True
+    assert worker.failed is True
+    assert worker._sync_grace_deadline is None
+
+
+def test_process_recovery_runs_reinit_when_requested(tmp_config_dir, sample_config):
+    from unittest.mock import patch
+
+    worker = _make_worker(tmp_config_dir, sample_config)
+    worker._reinit_requested = True
+    worker._dongle.clock_synced = False
+
+    with patch.object(worker, "reinit_dongle") as reinit:
+        worker.process_recovery()
+
+    reinit.assert_called_once()
+    assert worker._reinit_requested is False
+
+
+def test_hub_health_degraded_when_any_local_clock_recovery_exhausted(tmp_config_dir, sample_config):
+    """One local dongle exhausting clock recovery degrades hub health even if
+    another local dongle is still fine — so Docker unhealthy can trigger
+    external power-cycle automation."""
+    from unittest.mock import patch
+
+    bridge = _make_bridge_for_health(sample_config)
+    ok = _mock_worker()
+    exhausted = _mock_worker(failed=True, clock_recovery_exhausted=True)
+
+    with patch("bridge._mark_healthy") as mark_ok, patch("bridge._mark_unhealthy") as mark_bad:
+        bridge._update_hub_health([ok, exhausted])
+
+    mark_bad.assert_called_once()
+    mark_ok.assert_not_called()
+    published = {c.args[0]: c.args[1] for c in bridge._gateway.publish.call_args_list}
+    assert published["wyzesense2mqtt/hub/hub-abc/health"] == "degraded"

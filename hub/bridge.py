@@ -117,6 +117,11 @@ from sensors import SENSOR_TYPES as _SENSOR_TYPES
 # reversible; removal only acts on sensors past orphan_retention_days.
 ORPHAN_SWEEP_INTERVAL_SECONDS = 3600
 
+# Soft-reinit cooldown after a clock-sync loss, and how long to wait for the
+# dongle to re-request time sync before marking Docker health degraded.
+REINIT_COOLDOWN_SECONDS = 60
+SYNC_GRACE_SECONDS = 120
+
 # ---------------------------------------------------------------------------
 # Remote WebSocket transport
 #
@@ -295,6 +300,14 @@ class DongleWorker:
         self._failed = False
         self._stopped = False
 
+        # Clock-sync recovery: latch good sync, soft-reinit on loss, escalate
+        # to Docker unhealthy if the dongle does not re-sync within grace.
+        self._clock_ok = False
+        self._reinit_requested = False
+        self._last_reinit_at = 0.0
+        self._sync_grace_deadline: float | None = None
+        self._clock_recovery_exhausted = False
+
         # Dongle-MAC-derived topics (set after dongle opens)
         self._scan_topic = ""
         self._remove_topic = ""
@@ -325,6 +338,11 @@ class DongleWorker:
         """True if this worker's dongle has encountered a fatal hardware error."""
         return self._failed
 
+    @property
+    def clock_recovery_exhausted(self) -> bool:
+        """True when soft re-init failed to restore time sync; degrades hub health."""
+        return self._clock_recovery_exhausted
+
     # ------------------------------------------------------------------
     # Startup
     # ------------------------------------------------------------------
@@ -354,7 +372,7 @@ class DongleWorker:
         self._init_sensors()
 
         self._initialized = True
-        self._logger.info(f"DongleWorker ready — dongle={mac}  sensors={len(self._registry.sensors)}")
+        self._logger.info(f"DongleWorker ready — dongle={mac}  sensors={len(self._paired_macs)}")
         self._gateway.publish(self._dongle_status_topic, "online", is_json=False, qos=QOS_STATUS, retain=RETAIN_STATUS)
 
     @retry(
@@ -734,6 +752,9 @@ class DongleWorker:
         self._logger.info(f"Keypad command for {mac}: {payload_str!r}")
 
         cfg = self._config
+        # Echo the requested mode onto the sensor state topic (retained data).
+        # Do not use RETAIN_COMMAND here — that flag is for command topics we
+        # subscribe to; this publish is state for HA to display.
         self._gateway.publish(
             f"{cfg['self_topic_root']}/sensor/{mac}",
             {"alarm_mode": payload_str},
@@ -901,14 +922,21 @@ class DongleWorker:
 
     def _on_dongle_event(self, dongle, event) -> None:
         """Handle a sensor event from the dongle worker thread."""
+        # Clock-sync diagnostics must be handled even before _initialized so a
+        # sync that arrives during open/start still latches _clock_ok.
+        if isinstance(event, str):
+            self._handle_dongle_message(event)
+            return
+
         if not self._initialized:
             return
 
-        if isinstance(event, str):
-            self._logger.warning(f"Dongle message: {event}")
-            return
-
         self._logger.debug(f"Sensor event from {event.mac}: {event}")
+
+        # V1 packets carry the dongle clock; a zero timestamp after we had a
+        # good sync is the same failure mode as an event-log sync loss.
+        if getattr(event, "timestamp", 1) <= 0 and self._clock_ok:
+            self._request_clock_recovery("sensor event timestamp=0 after clock was synchronized")
 
         if not self._valid_sensor_mac_or_delete(event.mac):
             return
@@ -973,8 +1001,10 @@ class DongleWorker:
         if getattr(event, "sensor_type", None) == "chime":
             self._subscribe_chime(event.mac)
 
-        # Update last_seen and flip online flag
-        registry.state[event.mac]["last_seen"] = event.timestamp
+        # Update last_seen and flip online flag.  Never persist a zero/epoch
+        # dongle timestamp — that would immediately mark the sensor offline.
+        event_ts = getattr(event, "timestamp", 0) or 0
+        registry.state[event.mac]["last_seen"] = event_ts if event_ts > 0 else time.time()
         if not registry.state[event.mac]["online"]:
             registry.state[event.mac]["online"] = True
             _name = registry.sensors.get(event.mac, {}).get("name", "")
@@ -1042,6 +1072,8 @@ class DongleWorker:
 
             pin_valid = not configured_pins or event.pin in configured_pins
             self._logger.info(f"Keypad {event.mac}: PIN confirmed — valid={pin_valid}")
+            # Ephemeral automation event — must not be retained or HA/automations
+            # would re-see a stale PIN confirm after restart.
             self._gateway.publish(
                 f"{cfg['self_topic_root']}/sensor/{event.mac}/pin",
                 {
@@ -1049,9 +1081,11 @@ class DongleWorker:
                     "battery": getattr(event, "battery", None),
                     "signal_strength": getattr(event, "signal_strength", None),
                 },
+                retain=False,
             )
             return
         if event.event == "keypad_alarm":
+            # Ephemeral automation event — do not retain.
             self._gateway.publish(
                 f"{cfg['self_topic_root']}/sensor/{event.mac}/alarm",
                 {
@@ -1059,6 +1093,7 @@ class DongleWorker:
                     "battery": getattr(event, "battery", None),
                     "signal_strength": getattr(event, "signal_strength", None),
                 },
+                retain=False,
             )
             return
 
@@ -1091,6 +1126,189 @@ class DongleWorker:
         self._gateway.publish(f"{cfg['self_topic_root']}/sensor/{event.mac}", payload)
 
     # ------------------------------------------------------------------
+    # Clock-sync recovery
+    # ------------------------------------------------------------------
+
+    def _handle_dongle_message(self, message: str) -> None:
+        """Handle diagnostic string events from the dongle protocol layer."""
+        if message == dongle_protocol.MSG_CLOCK_SYNCED:
+            was_recovering = self._sync_grace_deadline is not None or self._reinit_requested
+            self._clock_ok = True
+            self._sync_grace_deadline = None
+            self._reinit_requested = False
+            if was_recovering:
+                self._logger.info(f"Dongle {self.dongle_mac} time sync restored")
+            else:
+                self._logger.debug(f"Dongle {self.dongle_mac} time synchronized")
+            return
+
+        if message == dongle_protocol.MSG_CLOCK_SYNC_LOST:
+            self._request_clock_recovery("event log timestamp=0 after clock was synchronized")
+            return
+
+        if message == dongle_protocol.MSG_CLOCK_NOT_YET_SYNCED:
+            # Startup / post-reinit noise.  If grace already expired, escalate.
+            if (
+                self._sync_grace_deadline is not None
+                and time.time() >= self._sync_grace_deadline
+                and not self._clock_ok
+            ):
+                self._request_clock_recovery("timestamp=0 after sync grace period expired")
+            else:
+                self._logger.debug(f"Dongle message: {message}")
+            return
+
+        self._logger.warning(f"Dongle message: {message}")
+
+    def _request_clock_recovery(self, reason: str) -> None:
+        """Flag soft re-init or escalate if recovery already failed.
+
+        Safe to call from the HID worker thread — only sets flags; the actual
+        reopen happens on the Bridge main loop via ``process_recovery``.
+        """
+        self._clock_ok = False
+        if self._clock_recovery_exhausted or self._failed or self._stopped:
+            return
+
+        # Already waiting on a post-reinit grace window — let it expire.
+        if self._sync_grace_deadline is not None and time.time() < self._sync_grace_deadline:
+            self._logger.warning(f"Dongle {self.dongle_mac} clock issue during sync grace: {reason}")
+            return
+
+        # Grace already over without sync, or a fresh loss after a prior OK clock.
+        if self._sync_grace_deadline is not None and time.time() >= self._sync_grace_deadline:
+            self._logger.error(f"Dongle {self.dongle_mac} still unsynchronized after grace: {reason}")
+            # Defer escalation to the main loop so we don't publish offline
+            # from the HID thread while holding protocol locks.
+            self._reinit_requested = False
+            # Stash a sentinel deadline of 0 so process_recovery escalates.
+            self._sync_grace_deadline = 0.0
+            return
+
+        self._logger.warning(f"Dongle {self.dongle_mac} lost time sync ({reason}) — requesting soft re-init")
+        self._reinit_requested = True
+
+    def process_recovery(self) -> None:
+        """Run clock-sync recovery steps from the Bridge main loop.
+
+        Soft-reinits the dongle after sync loss; if the post-reinit grace
+        window expires without a successful sync, marks the worker failed so
+        hub Docker health goes degraded for external power-cycle automation.
+        """
+        if self._failed or self._stopped or self._clock_recovery_exhausted:
+            return
+
+        # Pick up a sync that arrived before the worker finished start().
+        if self._dongle and getattr(self._dongle, "clock_synced", False) and not self._clock_ok:
+            self._clock_ok = True
+            self._sync_grace_deadline = None
+            self._reinit_requested = False
+
+        if (
+            self._sync_grace_deadline is not None
+            and time.time() >= self._sync_grace_deadline
+            and not self._clock_ok
+        ):
+            self._escalate_clock_recovery("sync grace period expired without time sync")
+            return
+
+        if self._reinit_requested:
+            self._reinit_requested = False
+            self.reinit_dongle()
+
+    def reinit_dongle(self) -> None:
+        """Stop and reopen the dongle to restore protocol/time sync.
+
+        Modeled on ``reconnect_remote``.  Must run on the Bridge main loop,
+        never from the HID worker thread (``stop`` joins that thread).
+        """
+        if self._failed or self._stopped or self._clock_recovery_exhausted:
+            return
+        now = time.time()
+        if now - self._last_reinit_at < REINIT_COOLDOWN_SECONDS:
+            self._logger.warning(
+                f"Dongle {self.dongle_mac} re-init skipped — cooldown "
+                f"({REINIT_COOLDOWN_SECONDS}s) not elapsed"
+            )
+            # Keep trying after cooldown; re-arm the request.
+            self._reinit_requested = True
+            return
+
+        self._logger.warning(f"Re-initializing dongle {self.dongle_mac} after time sync loss")
+        self._last_reinit_at = now
+        self._clock_ok = False
+        if self._dongle:
+            try:
+                self._dongle.stop()
+            except Exception:
+                self._logger.debug("Error stopping dongle during re-init", exc_info=True)
+            self._dongle = None
+        try:
+            self._open_dongle()
+            self._init_sensors(wait=False)
+            self._sync_grace_deadline = time.time() + SYNC_GRACE_SECONDS
+            self._gateway.publish(
+                self._dongle_status_topic, "online", is_json=False, qos=QOS_STATUS, retain=RETAIN_STATUS
+            )
+            self._logger.info(
+                f"Dongle {self.dongle_mac} re-opened — waiting up to {SYNC_GRACE_SECONDS}s for time sync"
+            )
+        except Exception:
+            self._logger.error(f"Failed to re-initialize dongle {self.dongle_mac}", exc_info=True)
+            self._escalate_clock_recovery("dongle re-open failed")
+
+    def _escalate_clock_recovery(self, reason: str) -> None:
+        """Mark soft recovery exhausted and fail the worker (degrades hub health)."""
+        if self._clock_recovery_exhausted:
+            return
+        self._clock_recovery_exhausted = True
+        self._failed = True
+        self._sync_grace_deadline = None
+        self._reinit_requested = False
+        _name = f" ({self.dongle_mac})" if self.dongle_mac else ""
+        self._logger.error(
+            f"Dongle{_name} clock recovery failed ({reason}); "
+            "marking unhealthy — power-cycle may be required"
+        )
+        self._publish_worker_offline()
+
+    def _publish_worker_offline(self) -> None:
+        """Best-effort: publish dongle, remote, and owned sensors offline."""
+        cfg = self._config
+        try:
+            if self._gateway and self._dongle_status_topic:
+                self._gateway.publish(
+                    self._dongle_status_topic,
+                    "offline",
+                    is_json=False,
+                    qos=QOS_STATUS,
+                    retain=RETAIN_STATUS,
+                )
+            if self._gateway and self._remote_id:
+                self._gateway.publish(
+                    f"{cfg['self_topic_root']}/remote/{self._remote_id}/status",
+                    "offline",
+                    is_json=False,
+                    qos=QOS_STATUS,
+                    retain=RETAIN_STATUS,
+                )
+            if self._gateway and self._registry:
+                own_mac = self._dongle.mac if self._dongle else None
+                for mac, state in list(self._registry.state.items()):
+                    if state.get("dongle") == own_mac and state.get("online"):
+                        self._gateway.publish(
+                            f"{cfg['self_topic_root']}/sensor/{mac}/status",
+                            "offline",
+                            is_json=False,
+                            qos=QOS_STATUS,
+                            retain=RETAIN_STATUS,
+                        )
+                        state["online"] = False
+                self._registry.save_state()
+        except Exception:
+            self._logger.debug("Failed to publish offline status during worker failure", exc_info=True)
+
+    # ------------------------------------------------------------------
     # Per-loop operations (called from Bridge.run)
     # ------------------------------------------------------------------
 
@@ -1111,40 +1329,7 @@ class DongleWorker:
                 f"Dongle{_name} at {self._device_path} has failed and will no longer be polled: {exc}",
                 exc_info=True,
             )
-            cfg = self._config
-            # Best-effort: publish dongle, remote device, and sensors offline.
-            try:
-                if self._gateway and self._dongle_status_topic:
-                    self._gateway.publish(
-                        self._dongle_status_topic,
-                        "offline",
-                        is_json=False,
-                        qos=QOS_STATUS,
-                        retain=RETAIN_STATUS,
-                    )
-                if self._gateway and self._remote_id:
-                    self._gateway.publish(
-                        f"{cfg['self_topic_root']}/remote/{self._remote_id}/status",
-                        "offline",
-                        is_json=False,
-                        qos=QOS_STATUS,
-                        retain=RETAIN_STATUS,
-                    )
-                if self._gateway and self._registry:
-                    own_mac = self._dongle.mac if self._dongle else None
-                    for mac, state in list(self._registry.state.items()):
-                        if state.get("dongle") == own_mac and state.get("online"):
-                            self._gateway.publish(
-                                f"{cfg['self_topic_root']}/sensor/{mac}/status",
-                                "offline",
-                                is_json=False,
-                                qos=QOS_STATUS,
-                                retain=RETAIN_STATUS,
-                            )
-                            state["online"] = False
-                    self._registry.save_state()
-            except Exception:
-                self._logger.debug("Failed to publish offline status during dongle failure", exc_info=True)
+            self._publish_worker_offline()
 
     def check_sensor_availability(self) -> None:
         """Mark this dongle's sensors offline when last_seen exceeds their timeout."""
@@ -1183,9 +1368,14 @@ class DongleWorker:
             self._dongle.stop()
             self._dongle = None
         self._transport = transport
+        self._clock_ok = False
+        self._reinit_requested = False
+        self._sync_grace_deadline = None
         try:
             self._open_dongle()
             self._init_sensors(wait=False)
+            # Remote reconnect is a full reopen; give the same grace for sync.
+            self._sync_grace_deadline = time.time() + SYNC_GRACE_SECONDS
             self._gateway.publish(
                 self._dongle_status_topic, "online", is_json=False, qos=QOS_STATUS, retain=RETAIN_STATUS
             )
@@ -1369,15 +1559,14 @@ class Bridge:
             self._logger.info("Clearing retained HA discovery topics (hass_discovery is disabled)")
             remote_ids = [w._remote_id for w in workers_snapshot if w._remote_id]
             dongle_macs = [w.dongle_mac for w in workers_snapshot if w.dongle_mac]
+            # Shared registry — iterate once, not once per worker.
             sensors = [
                 (mac, sensor.get("sensor_type", "unknown"))
-                for w in workers_snapshot
-                if w._registry
-                for mac, sensor in w._registry.sensors.items()
+                for mac, sensor in (self._registry.sensors if self._registry else {}).items()
             ]
             self._gateway.clear_all_hass_discovery(self._hub_id, remote_ids, dongle_macs, sensors, wait=False)
 
-        total_sensors = sum(len(w._registry.sensors) for w in workers_snapshot if w._registry)
+        total_sensors = len(self._registry.sensors) if self._registry else 0
         with self._workers_lock:
             n_workers = len(self._workers)
         self._logger.info(f"Bridge ready — {n_workers} dongle(s), {total_sensors} sensor(s) active")
@@ -1668,13 +1857,16 @@ class Bridge:
         Hub health reflects the hub's own area only: the running main loop
         plus its LOCAL dongles.  Remote workers never degrade the hub — their
         state lives on the remote and dongle devices, and a hub restart could
-        not fix them anyway.  Only when every local dongle has failed is the
-        hub marked degraded, since a container restart may re-enumerate them;
-        a hub with no local dongles (remote-only mode) stays healthy as long
-        as the loop runs.
+        not fix them anyway.  The hub is marked degraded when every local
+        dongle has failed (a container restart may re-enumerate them), or when
+        any local dongle exhausted soft clock-sync recovery (external
+        power-cycle automation can react to Docker unhealthy).  A hub with no
+        local dongles (remote-only mode) stays healthy as long as the loop runs.
         """
         local_workers = [w for w in workers if w._remote_id is None]
-        if local_workers and all(w.failed for w in local_workers):
+        clock_exhausted = any(getattr(w, "clock_recovery_exhausted", False) for w in local_workers)
+        all_local_failed = bool(local_workers) and all(w.failed for w in local_workers)
+        if clock_exhausted or all_local_failed:
             _mark_unhealthy()
             self._publish_hub_health("degraded")
         else:
@@ -2473,6 +2665,8 @@ class Bridge:
                 any_failed = False
                 for worker in workers:
                     worker.check_health()
+                    if not worker.failed:
+                        worker.process_recovery()
                     if worker.failed:
                         any_failed = True
 

@@ -700,6 +700,12 @@ class SensorEvent:
 # Dongle – manages the USB HID connection and command/event loop
 # ---------------------------------------------------------------------------
 
+# Clock-sync diagnostic strings delivered via the Dongle event_handler.
+# The bridge latches health from these; keep them stable.
+MSG_CLOCK_SYNCED = "Dongle clock synchronized"
+MSG_CLOCK_NOT_YET_SYNCED = "Dongle sent event log with timestamp=0 (clock not yet synchronized)"
+MSG_CLOCK_SYNC_LOST = "Dongle clock sync lost (event log timestamp=0)"
+
 
 class Dongle:
     """Manages the USB HID connection to the WyzeSense bridge dongle."""
@@ -720,6 +726,8 @@ class Dongle:
         self._thread = threading.Thread(target=self._worker, name="dongle-worker", daemon=True)
         self._event_handler = event_handler
         self._last_exception: Exception | None = None
+        # Set True after a successful NOTIFY_SYNC_TIME reply; cleared on sync loss.
+        self.clock_synced = False
 
         self._handlers: dict = {
             Packet.NOTIFY_SYNC_TIME: self._on_sync_time,
@@ -757,16 +765,28 @@ class Dongle:
         self._event_handler(self, event)
 
     def _on_sync_time(self, pkt: Packet) -> None:
-        self._send_packet(Packet.sync_time_ack())
+        ack = Packet.sync_time_ack()
+        self._send_packet(ack)
+        self.clock_synced = True
+        epoch_ms = struct.unpack(">Q", ack.payload)[0]
+        _logger.debug("Dongle time sync reply sent (epoch_ms=%s)", epoch_ms)
+        self._event_handler(self, MSG_CLOCK_SYNCED)
 
     def _on_event_log(self, pkt: Packet) -> None:
         assert len(pkt.payload) >= 9
         ts, _msg_len = struct.unpack_from(">QB", pkt.payload)
-        tm = datetime.datetime.fromtimestamp(ts / 1000.0)
         msg = pkt.payload[9:]
-        _logger.debug("Dongle log: time=%s, data=%s", tm.isoformat(), bytes_to_hex(msg))
         if ts == 0:
-            self._event_handler(self, "Dongle sent event log with timestamp=0 (clock not yet synchronized)")
+            if self.clock_synced:
+                self.clock_synced = False
+                _logger.warning("Dongle event log timestamp=0 after clock was synchronized")
+                self._event_handler(self, MSG_CLOCK_SYNC_LOST)
+            else:
+                _logger.debug("Dongle event log timestamp=0 (clock not yet synchronized)")
+                self._event_handler(self, MSG_CLOCK_NOT_YET_SYNCED)
+            return
+        tm = datetime.datetime.fromtimestamp(ts / 1000.0)
+        _logger.debug("Dongle log: time=%s, data=%s", tm.isoformat(), bytes_to_hex(msg))
 
     # ------------------------------------------------------------------
     # Internal transport

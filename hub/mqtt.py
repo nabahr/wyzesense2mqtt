@@ -71,9 +71,10 @@ and ensures sensible defaults without burdening users with MQTT semantics.
     — Retained so HA re-imports entity config after a restart without waiting
       for the next bridge publish cycle.
 
-  Data topics (sensor payloads):   QoS 0, retain=False
-    — High-frequency; at-most-once delivery is appropriate.  Not retained so
-      HA does not display stale sensor readings after a long silence.
+  Data topics (sensor payloads):   QoS 0, retain=True
+    — At-most-once delivery is fine for high-frequency updates.  Retained so
+      HA shows the last known sensor values after a broker/HA/ws2m restart
+      instead of unknown/unavailable until the next RF event.
 
   Command topics (button/select):  QoS 1, retain=False
     — At-least-once delivery so commands are not silently dropped, but not
@@ -114,7 +115,7 @@ QOS_NUMBER = 1
 
 RETAIN_STATUS = True
 RETAIN_DISCOVERY = True
-RETAIN_DATA = False
+RETAIN_DATA = True
 RETAIN_COMMAND = False
 RETAIN_NUMBER = True
 
@@ -909,7 +910,7 @@ def _publish(
     """Publish a single MQTT message.
 
     Pass payload=None to clear a retained topic (publishes an empty payload).
-    Defaults to data-topic settings (QoS 0, retain=False); callers override
+    Defaults to data-topic settings (QoS 0, retain=True); callers override
     qos/retain for status, discovery, command, and number topics.
     """
     if payload is None:
@@ -996,6 +997,8 @@ def clear_sensor_state_topics(
 
     Covers:
       - The sensor's primary data topic and status topic
+      - Ephemeral keypad event topics (pin, alarm) — cleared in case they were
+        ever retained by an older build
       - Config entity state topics common to all sensors (sensor_name,
         device_class, invert_state, pin_count)
       - Chime number state topics (ring_id, volume, repeat_count) when
@@ -1007,6 +1010,8 @@ def clear_sensor_state_topics(
     mac_topic = f"{cfg['self_topic_root']}/sensor/{sensor_mac}"
     _publish(client, logger, f"{mac_topic}/status", None, wait=wait, qos=QOS_STATUS, retain=RETAIN_STATUS)
     _publish(client, logger, mac_topic, None, wait=wait)
+    for suffix in ["pin", "alarm"]:
+        _publish(client, logger, f"{mac_topic}/{suffix}", None, wait=wait)
     for suffix in ["sensor_name", "device_class", "invert_state", "pin_count"]:
         _publish(client, logger, f"{mac_topic}/{suffix}", None, wait=wait, qos=QOS_NUMBER, retain=RETAIN_NUMBER)
     if sensor_type == "chime":

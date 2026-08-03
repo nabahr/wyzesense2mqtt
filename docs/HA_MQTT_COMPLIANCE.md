@@ -89,7 +89,7 @@ Values are hardcoded per message type for correctness:
 |---|---|---|---|
 | Status (online/offline) | 1 | true | HA must recover availability after restart |
 | Discovery config | 1 | true | HA must recover entity config after restart |
-| Sensor data payload | 0 | false | High-frequency; stale reads undesirable |
+| Sensor data payload | 0 | true | HA shows last known values after restart instead of unknown |
 | Commands (buttons, selects) | 1 | false | Reliable delivery; must not replay on reconnect |
 | Number/config state topics | 1 | true | HA must recover current values after restart |
 

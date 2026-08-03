@@ -866,3 +866,68 @@ class TestLocalTransport:
             t = LocalTransport("/dev/hidraw0")
         # LocalTransport has no remote_id attribute — that lives on RemoteTransport
         assert not hasattr(t, "remote_id")
+
+
+# ---------------------------------------------------------------------------
+# Clock sync latch / event-log zero timestamp signalling
+# ---------------------------------------------------------------------------
+
+
+def _make_dongle_for_clock_handlers(event_handler=None):
+    """Minimal Dongle stub that can exercise sync/event-log handlers."""
+    from unittest.mock import MagicMock
+
+    from dongle_protocol import Dongle
+
+    dongle = Dongle.__new__(Dongle)
+    dongle.clock_synced = False
+    dongle._event_handler = event_handler or MagicMock()
+    dongle._send_packet = MagicMock()
+    return dongle
+
+
+def test_on_sync_time_sets_clock_synced_and_notifies():
+    from dongle_protocol import MSG_CLOCK_SYNCED, Packet
+
+    events = []
+    dongle = _make_dongle_for_clock_handlers(lambda d, e: events.append(e))
+    dongle._on_sync_time(Packet(Packet.NOTIFY_SYNC_TIME, b""))
+
+    assert dongle.clock_synced is True
+    dongle._send_packet.assert_called_once()
+    sent = dongle._send_packet.call_args[0][0]
+    assert sent.cmd == Packet.NOTIFY_SYNC_TIME + 1
+    assert MSG_CLOCK_SYNCED in events
+
+
+def test_event_log_ts0_before_sync_emits_not_yet_synced():
+    import struct
+    from unittest.mock import MagicMock
+
+    from dongle_protocol import MSG_CLOCK_NOT_YET_SYNCED, MSG_CLOCK_SYNC_LOST, Packet
+
+    handler = MagicMock()
+    dongle = _make_dongle_for_clock_handlers(handler)
+    payload = struct.pack(">QB", 0, 0) + b"x"
+    dongle._on_event_log(Packet(Packet.NOTIFY_EVENT_LOG, payload))
+
+    handler.assert_called_once_with(dongle, MSG_CLOCK_NOT_YET_SYNCED)
+    assert dongle.clock_synced is False
+    # Must not look like a sync-loss signal
+    assert handler.call_args[0][1] != MSG_CLOCK_SYNC_LOST
+
+
+def test_event_log_ts0_after_sync_emits_sync_lost():
+    import struct
+    from unittest.mock import MagicMock
+
+    from dongle_protocol import MSG_CLOCK_SYNC_LOST, Packet
+
+    handler = MagicMock()
+    dongle = _make_dongle_for_clock_handlers(handler)
+    dongle.clock_synced = True
+    payload = struct.pack(">QB", 0, 0) + b"x"
+    dongle._on_event_log(Packet(Packet.NOTIFY_EVENT_LOG, payload))
+
+    handler.assert_called_once_with(dongle, MSG_CLOCK_SYNC_LOST)
+    assert dongle.clock_synced is False

@@ -1206,8 +1206,8 @@ def test_qos_and_retain_constants_exist():
     # Status and discovery must be retained for HA recovery after restart
     assert RETAIN_STATUS is True
     assert RETAIN_DISCOVERY is True
-    # Data topics must NOT be retained (avoid stale readings)
-    assert RETAIN_DATA is False
+    # Data topics are retained so HA keeps last-known values across restarts
+    assert RETAIN_DATA is True
     # Commands must NOT be retained (avoid replay on reconnect)
     assert RETAIN_COMMAND is False
     # All QoS values are 0 or 1 (valid MQTT QoS levels for a bridge)
