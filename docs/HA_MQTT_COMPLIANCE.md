@@ -28,10 +28,15 @@ Each component entry includes:
 - `platform` (e.g. `sensor`, `binary_sensor`) — required inside `components`
   since there's no longer a topic-derived component type.
 - `unique_id`, `value_template`, `device_class`, etc.
-- `has_entity_name: true` with `name: null` (or a short suffix like
-  `"Extension probe"`) so entity names follow the modern
-  `<Device Name> <Entity Name>` convention and pick up translated default
-  names for `device_class`-based entities (e.g. "Battery", "Signal strength").
+- `has_entity_name: true` with naming per HA MQTT guidelines:
+  - `name: null` **only** for a true main feature (contact/motion binary_sensor,
+    keypad alarm panel) → `binary_sensor.my_device`
+  - leak moisture uses explicit `Water leak` / `Probe water leak` (Zigbee-style
+    `…_water_leak` / `…_probe_water_leak` entity_ids)
+  - omit `name` when `device_class` should supply the label (temperature,
+    humidity, battery, signal_strength) → `sensor.my_device_temperature`
+  - explicit short `name` for other secondary entities and config controls.
+    Never embed the device name in `name`.
 
 Device-level fields (`device`, `origin`, `availability`,
 `availability_mode`, `state_topic`, `qos`) are set once at the top level and

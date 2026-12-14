@@ -29,6 +29,8 @@ def _make_worker(tmp_config_dir, sample_config):
 
     worker = DongleWorker.__new__(DongleWorker)
     worker._device_path = "/dev/hidraw0"
+    worker._transport = None
+    worker._remote_id = None
     worker._gateway = gateway
     worker._config = sample_config
     worker._hub_id = TEST_HUB_ID
@@ -39,7 +41,11 @@ def _make_worker(tmp_config_dir, sample_config):
     worker._clock_ok = False
     worker._reinit_requested = False
     worker._last_reinit_at = 0.0
+    worker._last_probe_at = 0.0
     worker._sync_grace_deadline = None
+    worker._saw_good_clock_since_recovery = False
+    worker._saw_zero_since_recovery = False
+    worker._recovery_reason = None
     worker._clock_recovery_exhausted = False
     worker._keypad_command_topics = {}
     worker._keypad_pin_capture = {}
@@ -957,7 +963,11 @@ def test_reconnect_remote_stops_old_and_opens_new(tmp_config_dir, sample_config)
     worker._clock_ok = False
     worker._reinit_requested = False
     worker._last_reinit_at = 0.0
+    worker._last_probe_at = 0.0
     worker._sync_grace_deadline = None
+    worker._saw_good_clock_since_recovery = False
+    worker._saw_zero_since_recovery = False
+    worker._recovery_reason = None
     worker._clock_recovery_exhausted = False
     worker._dongle = old_dongle
     worker._transport = None
@@ -3071,8 +3081,11 @@ def test_clock_synced_message_latches_clock_ok(tmp_config_dir, sample_config):
     worker._on_dongle_event(worker._dongle, MSG_CLOCK_SYNCED)
 
     assert worker._clock_ok is True
-    assert worker._sync_grace_deadline is None
+    assert worker._saw_good_clock_since_recovery is True
     assert worker._reinit_requested is False
+    worker.process_recovery()
+    assert worker._sync_grace_deadline is None
+    assert worker.failed is False
 
 
 def test_startup_not_yet_synced_does_not_request_reinit(tmp_config_dir, sample_config):
@@ -3116,7 +3129,7 @@ def test_zero_timestamp_event_after_clock_ok_requests_reinit(tmp_config_dir, sam
 def test_reinit_dongle_stops_and_reopens(tmp_config_dir, sample_config):
     from unittest.mock import patch
 
-    from bridge import SYNC_GRACE_SECONDS
+    from bridge import RECOVERY_GRACE_SECONDS
 
     worker = _make_worker(tmp_config_dir, sample_config)
     old = worker._dongle
@@ -3126,9 +3139,12 @@ def test_reinit_dongle_stops_and_reopens(tmp_config_dir, sample_config):
     new_dongle.list.return_value = []
     new_dongle.clock_synced = False
 
-    with patch.object(worker, "_open_dongle", side_effect=lambda: setattr(worker, "_dongle", new_dongle)):
-        with patch.object(worker, "_init_sensors") as init_sensors:
-            worker.reinit_dongle()
+    with (
+        patch("bridge.reset_usb_dongle", return_value=None),
+        patch.object(worker, "_open_dongle", side_effect=lambda: setattr(worker, "_dongle", new_dongle)),
+        patch.object(worker, "_init_sensors") as init_sensors,
+    ):
+        worker.reinit_dongle()
 
     old.stop.assert_called_once()
     init_sensors.assert_called_once_with(wait=False)
@@ -3136,7 +3152,7 @@ def test_reinit_dongle_stops_and_reopens(tmp_config_dir, sample_config):
     assert worker._clock_ok is False
     assert worker._sync_grace_deadline is not None
     assert worker._sync_grace_deadline > time.time()
-    assert worker._sync_grace_deadline <= time.time() + SYNC_GRACE_SECONDS + 1
+    assert worker._sync_grace_deadline <= time.time() + RECOVERY_GRACE_SECONDS + 1
 
 
 def test_reinit_respects_cooldown(tmp_config_dir, sample_config):
@@ -3150,10 +3166,40 @@ def test_reinit_respects_cooldown(tmp_config_dir, sample_config):
     assert worker._reinit_requested is True  # re-armed for later
 
 
+def test_probe_timeout_requests_usb_recovery(tmp_config_dir, sample_config):
+    from unittest.mock import patch
+
+    worker = _make_worker(tmp_config_dir, sample_config)
+    worker._clock_ok = True
+    worker._last_probe_at = 0
+    worker._dongle.clock_synced = True
+    worker._dongle.ping.side_effect = TimeoutError("no answer")
+
+    with patch.object(worker, "reinit_dongle") as reinit:
+        worker.process_recovery()
+
+    reinit.assert_called_once()
+    assert worker._recovery_reason == "timeout"
+
+
+def test_recovery_completes_when_clock_returns(tmp_config_dir, sample_config):
+    worker = _make_worker(tmp_config_dir, sample_config)
+    worker._sync_grace_deadline = time.time() + 30
+    worker._saw_good_clock_since_recovery = True
+    worker._clock_ok = True
+
+    worker.process_recovery()
+
+    assert worker._sync_grace_deadline is None
+    assert worker.failed is False
+    assert worker._clock_ok is True
+
+
 def test_process_recovery_escalates_when_grace_expires(tmp_config_dir, sample_config):
     worker = _make_worker(tmp_config_dir, sample_config)
     worker._clock_ok = False
     worker._sync_grace_deadline = time.time() - 1
+    worker._saw_zero_since_recovery = True
     worker._dongle.clock_synced = False
 
     worker.process_recovery()
@@ -3161,6 +3207,27 @@ def test_process_recovery_escalates_when_grace_expires(tmp_config_dir, sample_co
     assert worker._clock_recovery_exhausted is True
     assert worker.failed is True
     assert worker._sync_grace_deadline is None
+
+
+def test_grace_expires_without_zero_completes_on_probe(tmp_config_dir, sample_config):
+    """A reset dongle that answers and does not send timestamp 0 is recovered.
+
+    Sensor heartbeats are hours apart, so silence alone must not demand a
+    power cycle.
+    """
+    worker = _make_worker(tmp_config_dir, sample_config)
+    worker._clock_ok = False
+    worker._sync_grace_deadline = time.time() - 1
+    worker._saw_zero_since_recovery = False
+    worker._dongle.clock_synced = False
+    worker._dongle.ping.return_value = None
+
+    worker.process_recovery()
+
+    assert worker._clock_recovery_exhausted is False
+    assert worker.failed is False
+    assert worker._sync_grace_deadline is None
+    worker._dongle.ping.assert_called_once()
 
 
 def test_process_recovery_runs_reinit_when_requested(tmp_config_dir, sample_config):
@@ -3194,3 +3261,153 @@ def test_hub_health_degraded_when_any_local_clock_recovery_exhausted(tmp_config_
     mark_ok.assert_not_called()
     published = {c.args[0]: c.args[1] for c in bridge._gateway.publish.call_args_list}
     assert published["wyzesense2mqtt/hub/hub-abc/health"] == "degraded"
+    assert published["wyzesense2mqtt/hub/hub-abc/power_cycle"] == "required"
+
+
+# ---------------------------------------------------------------------------
+# Retained MQTT telemetry merge (leak climate + alarm, detached probe)
+# ---------------------------------------------------------------------------
+
+
+def test_leak_events_merge_state_and_climate_fields(tmp_config_dir, sample_config):
+    """Leak alarm + climate status must merge so retained JSON keeps all entities."""
+    from dongle_protocol import SensorEvent
+
+    worker = _make_worker(tmp_config_dir, sample_config)
+    worker._registry.sensors = {"AAAAAAAA": {"sensor_type": "leak", "name": "Basement"}}
+    worker._registry.state = {"AAAAAAAA": {"last_seen": time.time(), "online": True}}
+    worker._registry.update_sensor_type = MagicMock(return_value=False)
+
+    published = []
+
+    def _capture(topic, payload=None, **kwargs):
+        if isinstance(payload, dict) and topic == "wyzesense2mqtt/sensor/AAAAAAAA":
+            published.append(dict(payload))
+        return MagicMock(rc=0)
+
+    worker._gateway.publish = _capture
+
+    leak = SensorEvent(
+        "alarm",
+        "AAAAAAAA",
+        time.time(),
+        sensor_type="leak",
+        battery_raw=90,
+        signal_strength=40,
+        state="dry",
+        probe_state="wet",
+        probe_available=True,
+    )
+    climate = SensorEvent(
+        "status",
+        "AAAAAAAA",
+        time.time(),
+        sensor_type="leak",
+        battery_raw=90,
+        signal_strength=40,
+        die_temp=25,
+        temperature="21.50",
+        humidity=48,
+    )
+
+    worker._on_dongle_event(worker._dongle, leak)
+    worker._on_dongle_event(worker._dongle, climate)
+
+    assert len(published) == 2
+    after_climate = published[1]
+    assert after_climate["state"] == "dry"
+    assert after_climate["probe_state"] == "wet"
+    assert after_climate["temperature"] == "21.50"
+    assert after_climate["humidity"] == 48
+
+    # A later leak alarm must not wipe climate fields from the retained payload.
+    leak2 = SensorEvent(
+        "alarm",
+        "AAAAAAAA",
+        time.time(),
+        sensor_type="leak",
+        battery_raw=88,
+        signal_strength=42,
+        state="wet",
+        probe_state="dry",
+        probe_available=True,
+    )
+    worker._on_dongle_event(worker._dongle, leak2)
+    after_leak = published[2]
+    assert after_leak["state"] == "wet"
+    assert after_leak["probe_state"] == "dry"
+    assert after_leak["temperature"] == "21.50"
+    assert after_leak["humidity"] == 48
+
+
+def test_leak_detached_probe_publishes_dry(tmp_config_dir, sample_config):
+    """When probe_available is false, probe_state must be dry (not missing/unavailable)."""
+    from dongle_protocol import SensorEvent
+
+    worker = _make_worker(tmp_config_dir, sample_config)
+    worker._registry.sensors = {"AAAAAAAA": {"sensor_type": "leak"}}
+    worker._registry.state = {"AAAAAAAA": {"last_seen": time.time(), "online": True}}
+    worker._registry.update_sensor_type = MagicMock(return_value=False)
+
+    published = []
+
+    def _capture(topic, payload=None, **kwargs):
+        if isinstance(payload, dict) and topic == "wyzesense2mqtt/sensor/AAAAAAAA":
+            published.append(dict(payload))
+        return MagicMock(rc=0)
+
+    worker._gateway.publish = _capture
+
+    event = SensorEvent(
+        "alarm",
+        "AAAAAAAA",
+        time.time(),
+        sensor_type="leak",
+        battery_raw=90,
+        signal_strength=40,
+        state="dry",
+        probe_state="wet",  # hardware may still report a bit; force dry when detached
+        probe_available=False,
+    )
+    worker._on_dongle_event(worker._dongle, event)
+
+    assert published[0]["probe_available"] is False
+    assert published[0]["probe_state"] == "dry"
+    assert published[0]["state"] == "dry"
+
+
+def test_leak_climate_only_defaults_binary_states_to_dry(tmp_config_dir, sample_config):
+    """Climate status without a prior leak alarm should still expose dry binary states."""
+    from dongle_protocol import SensorEvent
+
+    worker = _make_worker(tmp_config_dir, sample_config)
+    worker._registry.sensors = {"AAAAAAAA": {"sensor_type": "leak"}}
+    worker._registry.state = {"AAAAAAAA": {"last_seen": time.time(), "online": True}}
+    worker._registry.update_sensor_type = MagicMock(return_value=False)
+
+    published = []
+
+    def _capture(topic, payload=None, **kwargs):
+        if isinstance(payload, dict) and topic == "wyzesense2mqtt/sensor/AAAAAAAA":
+            published.append(dict(payload))
+        return MagicMock(rc=0)
+
+    worker._gateway.publish = _capture
+
+    climate = SensorEvent(
+        "status",
+        "AAAAAAAA",
+        time.time(),
+        sensor_type="leak",
+        battery_raw=90,
+        signal_strength=40,
+        die_temp=25,
+        temperature="19.00",
+        humidity=55,
+    )
+    worker._on_dongle_event(worker._dongle, climate)
+
+    assert published[0]["temperature"] == "19.00"
+    assert published[0]["humidity"] == 55
+    assert published[0]["state"] == "dry"
+    assert published[0]["probe_state"] == "dry"

@@ -98,7 +98,7 @@ from config import (
     load_hub_id,
     save_config,
 )
-from device_discovery import find_all_dongle_devices, list_char_devices
+from device_discovery import find_all_dongle_devices, list_char_devices, reset_usb_dongle
 from mqtt import (
     DISCOVERY_SCHEMA_VERSION,
     LOG_LEVEL_OPTIONS,
@@ -117,10 +117,17 @@ from sensors import SENSOR_TYPES as _SENSOR_TYPES
 # reversible; removal only acts on sensors past orphan_retention_days.
 ORPHAN_SWEEP_INTERVAL_SECONDS = 3600
 
-# Soft-reinit cooldown after a clock-sync loss, and how long to wait for the
-# dongle to re-request time sync before marking Docker health degraded.
-REINIT_COOLDOWN_SECONDS = 60
-SYNC_GRACE_SECONDS = 120
+# How often to ask a dongle that has already shown a running clock whether it
+# still answers. A timeout is the wedged-dongle signal. After a USB reset, wait
+# this long for a real timestamp before asking for a host power cycle.
+PROBE_INTERVAL_SECONDS = 60
+RECOVERY_GRACE_SECONDS = 90
+
+# Fields that must not be merged into the retained MQTT telemetry snapshot.
+# Leak/climate/keypad RF events only carry a subset of entity values; with
+# RETAIN_DATA each publish replaces the whole JSON, so we merge new fields
+# into the last-known snapshot first.
+_MQTT_SKIP_CACHE_KEYS = frozenset({"mac", "event", "pins", "ws2m_version", "ws2m_discovery_schema"})
 
 # ---------------------------------------------------------------------------
 # Remote WebSocket transport
@@ -305,7 +312,11 @@ class DongleWorker:
         self._clock_ok = False
         self._reinit_requested = False
         self._last_reinit_at = 0.0
+        self._last_probe_at = 0.0
         self._sync_grace_deadline: float | None = None
+        self._saw_good_clock_since_recovery = False
+        self._saw_zero_since_recovery = False
+        self._recovery_reason: str | None = None
         self._clock_recovery_exhausted = False
 
         # Dongle-MAC-derived topics (set after dongle opens)
@@ -374,6 +385,7 @@ class DongleWorker:
         self._initialized = True
         self._logger.info(f"DongleWorker ready — dongle={mac}  sensors={len(self._paired_macs)}")
         self._gateway.publish(self._dongle_status_topic, "online", is_json=False, qos=QOS_STATUS, retain=RETAIN_STATUS)
+        self._publish_recovery("ok")
 
     @retry(
         wait_exponential_multiplier=1000,
@@ -504,10 +516,6 @@ class DongleWorker:
         """Publish HA MQTT discovery and initial availability for one sensor."""
         sensor = self._registry.sensors.get(mac, {})
         online = self._registry.state.get(mac, {}).get("online", False)
-        # For leak sensors, probe_available comes from the most recent event (stored in state).
-        # Default True so first-publish before any event includes probe_state (it will be
-        # corrected on first event if there is no probe).
-        probe_available = self._registry.state.get(mac, {}).get("probe_available", True)
         self._gateway.publish_sensor_discovery(
             mac,
             sensor,
@@ -515,8 +523,68 @@ class DongleWorker:
             self._hub_id,
             sensor_online=online,
             wait=wait,
-            probe_available=probe_available,
         )
+
+    def _publish_sensor_data(self, mac: str, event_fields: dict) -> None:
+        """Publish merged sensor telemetry to the retained MQTT data topic.
+
+        Different RF event types for the same MAC carry different fields (e.g.
+        leak alarms have state/probe; climate status has temperature/humidity;
+        keypad mode vs motion).  Merging into ``state[mac]["mqtt"]`` keeps the
+        retained JSON complete so HA value_templates do not become Unknown
+        after reboot when only the latest partial event was retained.
+        """
+        registry = self._registry
+        cfg = self._config
+        state_entry = registry.state.setdefault(mac, {"last_seen": time.time(), "online": True})
+        cached = dict(state_entry.get("mqtt") or {})
+
+        for key, value in event_fields.items():
+            if key in _MQTT_SKIP_CACHE_KEYS or value is None:
+                continue
+            cached[key] = value
+
+        sensor_type = (
+            event_fields.get("sensor_type")
+            or cached.get("sensor_type")
+            or registry.sensors.get(mac, {}).get("sensor_type")
+        )
+        if sensor_type == "leak":
+            # Detached probe must read dry/off, not Unavailable / Unknown.
+            if cached.get("probe_available") is False:
+                cached["probe_state"] = "dry"
+            cached.setdefault("state", "dry")
+            cached.setdefault("probe_state", "dry")
+
+        if "probe_available" in cached:
+            state_entry["probe_available"] = cached["probe_available"]
+
+        payload = {}
+        payload.update(registry.sensors.get(mac, {}))
+        payload.update(cached)
+        # Never publish keypad PIN codes — sensor config is merged wholesale
+        # above, and pins must not appear on the MQTT data topic.
+        payload.pop("pins", None)
+
+        # Compute battery percentage from voltage using per-sensor discharge curves.
+        # SensorEvent provides battery_voltage (V); the % conversion requires SENSOR_TYPES
+        # which lives in sensors.py (an application module, not the protocol library).
+        if "battery_voltage" in payload and payload["battery_voltage"] is not None:
+            type_meta = _SENSOR_TYPES.get(payload.get("sensor_type") or sensor_type, {})
+            v_min = type_meta.get("battery_v_min")
+            v_max = type_meta.get("battery_v_max")
+            voltage = payload["battery_voltage"]
+            if v_min is not None and v_max is not None:
+                pct = (voltage - v_min) / (v_max - v_min) * 100.0
+                payload["battery"] = max(0, min(100, round(pct)))
+                cached["battery"] = payload["battery"]
+            else:
+                payload["battery"] = None
+
+        state_entry["mqtt"] = cached
+        payload["ws2m_version"] = VERSION
+        payload["ws2m_discovery_schema"] = DISCOVERY_SCHEMA_VERSION
+        self._gateway.publish(f"{cfg['self_topic_root']}/sensor/{mac}", payload)
 
     def _remove_sensor(self, mac: str, wait: bool = True) -> None:
         """Unpair from dongle, clear MQTT topics, remove from registry."""
@@ -925,7 +993,7 @@ class DongleWorker:
         # Clock-sync diagnostics must be handled even before _initialized so a
         # sync that arrives during open/start still latches _clock_ok.
         if isinstance(event, str):
-            self._handle_dongle_message(event)
+            self._handle_dongle_message(event, dongle)
             return
 
         if not self._initialized:
@@ -933,10 +1001,15 @@ class DongleWorker:
 
         self._logger.debug(f"Sensor event from {event.mac}: {event}")
 
-        # V1 packets carry the dongle clock; a zero timestamp after we had a
-        # good sync is the same failure mode as an event-log sync loss.
-        if getattr(event, "timestamp", 1) <= 0 and self._clock_ok:
-            self._request_clock_recovery("sensor event timestamp=0 after clock was synchronized")
+        # V1 packets carry the dongle clock. A zero timestamp is the wedged
+        # state once any earlier packet has shown the clock running. v2 packets
+        # use the host clock, so they never take this path.
+        if getattr(event, "timestamp", 1) <= 0 and (
+            self._clock_ok or getattr(dongle, "clock_synced", False)
+        ):
+            if dongle is not None:
+                dongle.clock_synced = False
+            self._request_clock_recovery("sensor event timestamp=0 after the dongle clock was running")
 
         if not self._valid_sensor_mac_or_delete(event.mac):
             return
@@ -988,13 +1061,6 @@ class DongleWorker:
                     if cfg["hass_discovery"]:
                         self._publish_sensor_discovery(event.mac)
 
-        # Track probe_available for leak sensors; re-publish discovery when it changes.
-        if hasattr(event, "probe_available"):
-            prev = registry.state[event.mac].get("probe_available")
-            registry.state[event.mac]["probe_available"] = event.probe_available
-            if prev != event.probe_available and cfg["hass_discovery"]:
-                self._publish_sensor_discovery(event.mac)
-
         # Ensure keypad/chime topics are subscribed on first event
         if getattr(event, "sensor_type", None) == "keypad":
             self._subscribe_keypad_command(event.mac)
@@ -1021,22 +1087,24 @@ class DongleWorker:
 
         # Route keypad sub-events
         if event.event == "keypad_mode":
-            self._gateway.publish(
-                f"{cfg['self_topic_root']}/sensor/{event.mac}",
+            self._publish_sensor_data(
+                event.mac,
                 {
                     "alarm_mode": event.alarm_mode,
                     "battery": getattr(event, "battery", None),
                     "signal_strength": getattr(event, "signal_strength", None),
+                    "sensor_type": getattr(event, "sensor_type", "keypad"),
                 },
             )
             return
         if event.event == "keypad_motion":
-            self._gateway.publish(
-                f"{cfg['self_topic_root']}/sensor/{event.mac}",
+            self._publish_sensor_data(
+                event.mac,
                 {
                     "motion": event.motion,
                     "battery": getattr(event, "battery", None),
                     "signal_strength": getattr(event, "signal_strength", None),
+                    "sensor_type": getattr(event, "sensor_type", "keypad"),
                 },
             )
             return
@@ -1101,164 +1169,187 @@ class DongleWorker:
             self._logger.debug(f"Ignoring non-data event type {event.event!r} from {event.mac}")
             return
 
-        payload = {}
-        payload.update(registry.sensors.get(event.mac, {}))
-        payload.update(vars(event))
-        # Never publish keypad PIN codes — sensor config is merged wholesale
-        # above, and pins must not appear on the MQTT data topic.
-        payload.pop("pins", None)
-        # Compute battery percentage from voltage using per-sensor discharge curves.
-        # SensorEvent provides battery_voltage (V); the % conversion requires SENSOR_TYPES
-        # which lives in sensors.py (an application module, not the protocol library).
-        if "battery_voltage" in payload and payload["battery_voltage"] is not None:
-            sensor_type = payload.get("sensor_type")
-            type_meta = _SENSOR_TYPES.get(sensor_type, {})
-            v_min = type_meta.get("battery_v_min")
-            v_max = type_meta.get("battery_v_max")
-            voltage = payload["battery_voltage"]
-            if v_min is not None and v_max is not None:
-                pct = (voltage - v_min) / (v_max - v_min) * 100.0
-                payload["battery"] = max(0, min(100, round(pct)))
-            else:
-                payload["battery"] = None
-        payload["ws2m_version"] = VERSION
-        payload["ws2m_discovery_schema"] = DISCOVERY_SCHEMA_VERSION
-        self._gateway.publish(f"{cfg['self_topic_root']}/sensor/{event.mac}", payload)
+        self._publish_sensor_data(event.mac, dict(vars(event)))
 
     # ------------------------------------------------------------------
     # Clock-sync recovery
     # ------------------------------------------------------------------
 
-    def _handle_dongle_message(self, message: str) -> None:
+    def _handle_dongle_message(self, message: str, dongle=None) -> None:
         """Handle diagnostic string events from the dongle protocol layer."""
+        mac = getattr(dongle, "mac", None) or self.dongle_mac or "unknown"
         if message == dongle_protocol.MSG_CLOCK_SYNCED:
-            was_recovering = self._sync_grace_deadline is not None or self._reinit_requested
             self._clock_ok = True
-            self._sync_grace_deadline = None
             self._reinit_requested = False
-            if was_recovering:
-                self._logger.info(f"Dongle {self.dongle_mac} time sync restored")
+            if self._sync_grace_deadline is not None:
+                self._saw_good_clock_since_recovery = True
+                self._logger.info(f"Dongle {mac} clock is running after recovery")
             else:
-                self._logger.debug(f"Dongle {self.dongle_mac} time synchronized")
+                self._logger.info(f"Dongle {mac} clock is running")
             return
 
         if message == dongle_protocol.MSG_CLOCK_SYNC_LOST:
-            self._request_clock_recovery("event log timestamp=0 after clock was synchronized")
+            self._request_clock_recovery("event log timestamp=0 after the dongle clock was running")
             return
 
         if message == dongle_protocol.MSG_CLOCK_NOT_YET_SYNCED:
-            # Startup / post-reinit noise.  If grace already expired, escalate.
-            if (
-                self._sync_grace_deadline is not None
-                and time.time() >= self._sync_grace_deadline
-                and not self._clock_ok
-            ):
-                self._request_clock_recovery("timestamp=0 after sync grace period expired")
-            else:
-                self._logger.debug(f"Dongle message: {message}")
+            # Normal at startup, and normal for a few seconds after a USB reset
+            # before the dongle asks for the time. Not a failure on its own.
+            self._logger.debug(f"Dongle message: {message}")
             return
 
         self._logger.warning(f"Dongle message: {message}")
 
     def _request_clock_recovery(self, reason: str) -> None:
-        """Flag soft re-init or escalate if recovery already failed.
-
-        Safe to call from the HID worker thread — only sets flags; the actual
-        reopen happens on the Bridge main loop via ``process_recovery``.
-        """
+        """Flag a USB reset. Safe to call from the HID thread — it only sets flags."""
         self._clock_ok = False
         if self._clock_recovery_exhausted or self._failed or self._stopped:
             return
 
-        # Already waiting on a post-reinit grace window — let it expire.
         if self._sync_grace_deadline is not None and time.time() < self._sync_grace_deadline:
-            self._logger.warning(f"Dongle {self.dongle_mac} clock issue during sync grace: {reason}")
+            self._saw_zero_since_recovery = True
+            if self._saw_good_clock_since_recovery:
+                self._logger.error(f"Dongle {self.dongle_mac} lost its clock again during recovery")
+                self._sync_grace_deadline = 0.0
+            else:
+                self._logger.info(f"Dongle {self.dongle_mac} timestamp 0 during recovery grace: {reason}")
             return
 
-        # Grace already over without sync, or a fresh loss after a prior OK clock.
-        if self._sync_grace_deadline is not None and time.time() >= self._sync_grace_deadline:
-            self._logger.error(f"Dongle {self.dongle_mac} still unsynchronized after grace: {reason}")
-            # Defer escalation to the main loop so we don't publish offline
-            # from the HID thread while holding protocol locks.
-            self._reinit_requested = False
-            # Stash a sentinel deadline of 0 so process_recovery escalates.
+        if self._sync_grace_deadline is not None:
             self._sync_grace_deadline = 0.0
             return
 
-        self._logger.warning(f"Dongle {self.dongle_mac} lost time sync ({reason}) — requesting soft re-init")
+        self._recovery_reason = "timestamp"
+        self._logger.warning(f"Dongle {self.dongle_mac} lost time sync ({reason})")
         self._reinit_requested = True
 
     def process_recovery(self) -> None:
-        """Run clock-sync recovery steps from the Bridge main loop.
+        """Probe the dongle and finish a USB reset from the Bridge main loop.
 
-        Soft-reinits the dongle after sync loss; if the post-reinit grace
-        window expires without a successful sync, marks the worker failed so
-        hub Docker health goes degraded for external power-cycle automation.
+        A timestamp of 0 is ignored until the dongle has shown a real clock.
+        After that, a zero timestamp or a probe timeout resets the USB device.
+        If the clock does not come back, the worker is failed so Docker health
+        goes degraded and the hub power-cycle entity turns on.
         """
         if self._failed or self._stopped or self._clock_recovery_exhausted:
             return
 
-        # Pick up a sync that arrived before the worker finished start().
-        if self._dongle and getattr(self._dongle, "clock_synced", False) and not self._clock_ok:
+        if self._dongle and self._dongle.clock_synced is True and not self._clock_ok:
             self._clock_ok = True
-            self._sync_grace_deadline = None
-            self._reinit_requested = False
+            if self._sync_grace_deadline is not None:
+                self._saw_good_clock_since_recovery = True
 
-        if (
-            self._sync_grace_deadline is not None
-            and time.time() >= self._sync_grace_deadline
-            and not self._clock_ok
-        ):
-            self._escalate_clock_recovery("sync grace period expired without time sync")
+        if self._sync_grace_deadline is not None:
+            if self._saw_good_clock_since_recovery and self._sync_grace_deadline > 0:
+                self._complete_recovery()
+                return
+            if time.time() < self._sync_grace_deadline:
+                return
+            # Sensor heartbeats can be hours apart, so a quiet dongle is not
+            # proof the reset failed. A live probe with no new timestamp 0
+            # means the radio is answering and is not advertising a dead clock.
+            # Timestamp 0 again, or a probe that times out, needs a power cycle.
+            if not self._saw_zero_since_recovery and self._probe_ok():
+                self._complete_recovery()
+                return
+            self._escalate_clock_recovery("dongle did not recover after USB reset")
             return
+
+        if self._clock_ok and time.time() - self._last_probe_at >= PROBE_INTERVAL_SECONDS:
+            self._last_probe_at = time.time()
+            self._probe_dongle()
 
         if self._reinit_requested:
             self._reinit_requested = False
             self.reinit_dongle()
 
-    def reinit_dongle(self) -> None:
-        """Stop and reopen the dongle to restore protocol/time sync.
+    def _probe_ok(self) -> bool:
+        if not self._dongle:
+            return False
+        try:
+            self._dongle.ping()
+            return True
+        except Exception:
+            return False
 
-        Modeled on ``reconnect_remote``.  Must run on the Bridge main loop,
-        never from the HID worker thread (``stop`` joins that thread).
-        """
+    def _probe_dongle(self) -> None:
+        """Periodic command. A timeout after a proven clock means the dongle is wedged."""
+        if not self._dongle:
+            return
+        try:
+            self._dongle.ping()
+        except Exception as exc:
+            self._logger.error(f"Dongle {self.dongle_mac} probe failed: {exc}")
+            if self._dongle is not None:
+                self._dongle.clock_synced = False
+            self._recovery_reason = "timeout"
+            self._clock_ok = False
+            self._reinit_requested = True
+
+    def reinit_dongle(self) -> None:
+        """Reset the USB device and reopen it. Must run on the Bridge main loop."""
         if self._failed or self._stopped or self._clock_recovery_exhausted:
             return
         now = time.time()
-        if now - self._last_reinit_at < REINIT_COOLDOWN_SECONDS:
-            self._logger.warning(
-                f"Dongle {self.dongle_mac} re-init skipped — cooldown "
-                f"({REINIT_COOLDOWN_SECONDS}s) not elapsed"
-            )
-            # Keep trying after cooldown; re-arm the request.
+        if now - self._last_reinit_at < RECOVERY_GRACE_SECONDS:
+            self._logger.warning(f"Dongle {self.dongle_mac} recovery skipped — already reset recently")
             self._reinit_requested = True
             return
 
-        self._logger.warning(f"Re-initializing dongle {self.dongle_mac} after time sync loss")
+        reason = self._recovery_reason or "timestamp"
+        self._logger.warning(f"Recovering dongle {self.dongle_mac} ({reason}) via USB reset")
         self._last_reinit_at = now
         self._clock_ok = False
+        self._saw_good_clock_since_recovery = False
+        self._saw_zero_since_recovery = False
         if self._dongle:
             try:
                 self._dongle.stop()
             except Exception:
-                self._logger.debug("Error stopping dongle during re-init", exc_info=True)
+                self._logger.debug("Error stopping dongle during recovery", exc_info=True)
             self._dongle = None
+
+        if self._transport is None and self._device_path and not str(self._device_path).startswith("<"):
+            try:
+                new_path = reset_usb_dongle(self._device_path, self._logger)
+            except Exception:
+                self._logger.error(f"USB reset error for {self._device_path}", exc_info=True)
+                new_path = None
+            if new_path:
+                self._device_path = new_path
+            else:
+                self._logger.warning(
+                    f"USB reset did not restore {self.dongle_mac}; reopening the existing HID device"
+                )
+
         try:
             self._open_dongle()
             self._init_sensors(wait=False)
-            self._sync_grace_deadline = time.time() + SYNC_GRACE_SECONDS
+            self._sync_grace_deadline = time.time() + RECOVERY_GRACE_SECONDS
             self._gateway.publish(
                 self._dongle_status_topic, "online", is_json=False, qos=QOS_STATUS, retain=RETAIN_STATUS
             )
             self._logger.info(
-                f"Dongle {self.dongle_mac} re-opened — waiting up to {SYNC_GRACE_SECONDS}s for time sync"
+                f"Dongle {self.dongle_mac} re-opened — waiting up to {RECOVERY_GRACE_SECONDS}s "
+                "for a running clock"
             )
         except Exception:
-            self._logger.error(f"Failed to re-initialize dongle {self.dongle_mac}", exc_info=True)
+            self._logger.error(f"Failed to re-open dongle {self.dongle_mac} after reset", exc_info=True)
             self._escalate_clock_recovery("dongle re-open failed")
 
+    def _complete_recovery(self) -> None:
+        self._sync_grace_deadline = None
+        self._recovery_reason = None
+        self._saw_good_clock_since_recovery = False
+        self._saw_zero_since_recovery = False
+        self._reinit_requested = False
+        self._clock_ok = True
+        self._last_probe_at = time.time()
+        self._publish_recovery("ok")
+        self._logger.info(f"Dongle {self.dongle_mac} recovered")
+
     def _escalate_clock_recovery(self, reason: str) -> None:
-        """Mark soft recovery exhausted and fail the worker (degrades hub health)."""
+        """USB reset did not help. Ask an external automation to cut power."""
         if self._clock_recovery_exhausted:
             return
         self._clock_recovery_exhausted = True
@@ -1267,10 +1358,22 @@ class DongleWorker:
         self._reinit_requested = False
         _name = f" ({self.dongle_mac})" if self.dongle_mac else ""
         self._logger.error(
-            f"Dongle{_name} clock recovery failed ({reason}); "
-            "marking unhealthy — power-cycle may be required"
+            f"Dongle{_name} did not recover ({reason}); power-cycle required"
         )
+        self._publish_recovery("power_cycle")
         self._publish_worker_offline()
+
+    def _publish_recovery(self, state: str) -> None:
+        """Publish ok or power_cycle on the dongle recovery topic (retained)."""
+        if not (self._gateway and self._config and self.dongle_mac):
+            return
+        self._gateway.publish(
+            f"{self._config['self_topic_root']}/dongle/{self.dongle_mac}/recovery",
+            state,
+            is_json=False,
+            qos=QOS_STATUS,
+            retain=RETAIN_STATUS,
+        )
 
     def _publish_worker_offline(self) -> None:
         """Best-effort: publish dongle, remote, and owned sensors offline."""
@@ -1371,11 +1474,11 @@ class DongleWorker:
         self._clock_ok = False
         self._reinit_requested = False
         self._sync_grace_deadline = None
+        self._saw_good_clock_since_recovery = False
+        self._saw_zero_since_recovery = False
         try:
             self._open_dongle()
             self._init_sensors(wait=False)
-            # Remote reconnect is a full reopen; give the same grace for sync.
-            self._sync_grace_deadline = time.time() + SYNC_GRACE_SECONDS
             self._gateway.publish(
                 self._dongle_status_topic, "online", is_json=False, qos=QOS_STATUS, retain=RETAIN_STATUS
             )
@@ -1866,6 +1969,7 @@ class Bridge:
         local_workers = [w for w in workers if w._remote_id is None]
         clock_exhausted = any(getattr(w, "clock_recovery_exhausted", False) for w in local_workers)
         all_local_failed = bool(local_workers) and all(w.failed for w in local_workers)
+        self._publish_power_cycle(clock_exhausted)
         if clock_exhausted or all_local_failed:
             _mark_unhealthy()
             self._publish_hub_health("degraded")
@@ -1873,6 +1977,18 @@ class Bridge:
             # Heartbeat — also catches a hung process via HEALTHCHECK.
             _mark_healthy()
             self._publish_hub_health("healthy")
+
+    def _publish_power_cycle(self, required: bool) -> None:
+        """Retained hub topic for a smart-plug automation. required or ok."""
+        if self._gateway and self._config and self._hub_id:
+            self._gateway.publish(
+                f"{self._config['self_topic_root']}/hub/{self._hub_id}/power_cycle",
+                "required" if required else "ok",
+                is_json=False,
+                wait=False,
+                qos=QOS_STATUS,
+                retain=RETAIN_STATUS,
+            )
 
     def _publish_hub_health(self, state: str) -> None:
         """Publish hub health state to <self_topic_root>/hub/<hub_id>/health (retained)."""

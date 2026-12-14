@@ -89,7 +89,11 @@ def test_leak_sensor_components_structure():
     assert "temperature" in components
     assert "humidity" in components
     assert components["state"]["device_class"] == "moisture"
+    assert components["state"]["name"] == "Water leak"
     assert components["probe_state"]["platform"] == "binary_sensor"
+    assert components["probe_state"]["name"] == "Probe water leak"
+    assert "name" not in components["temperature"]  # device_class-derived
+    assert "name" not in components["humidity"]
     assert components["temperature"]["unit_of_measurement"] == "°C"
     assert components["humidity"]["unit_of_measurement"] == "%"
 
@@ -101,9 +105,43 @@ def test_climate_sensor_components_structure():
     components = _build_climate_sensor_components("CCCCCCCC", {"sensor_type": "climate"}, mac_topic)
     assert "temperature" in components
     assert "humidity" in components
+    assert "name" not in components["temperature"]  # not main feature; class-derived
+    assert "name" not in components["humidity"]
     assert components["temperature"]["unit_of_measurement"] == "°F"
     assert components["temperature"]["device_class"] == "temperature"
     assert components["humidity"]["device_class"] == "humidity"
+
+
+def test_entity_naming_primary_vs_secondary():
+    """Only true main features use name=null; leak uses Zigbee-style water_leak names."""
+    from mqtt import (
+        _build_climate_sensor_components,
+        _build_diagnostic_components,
+        _build_leak_sensor_components,
+        _build_state_sensor_components,
+    )
+
+    contact = _build_state_sensor_components("AAAAAAAA", {"sensor_type": "switch"}, f"{_TEST_ROOT}/sensor/AAAAAAAA")
+    assert contact["state"]["name"] is None
+
+    motion = _build_state_sensor_components("BBBBBBBB", {"sensor_type": "motion"}, f"{_TEST_ROOT}/sensor/BBBBBBBB")
+    assert motion["state"]["name"] is None
+
+    leak = _build_leak_sensor_components("DDDDDDDD", {"sensor_type": "leak"}, f"{_TEST_ROOT}/sensor/DDDDDDDD")
+    assert leak["state"]["name"] == "Water leak"
+    assert leak["probe_state"]["name"] == "Probe water leak"
+    assert "name" not in leak["temperature"]
+    assert "name" not in leak["humidity"]
+
+    climate = _build_climate_sensor_components("CCCCCCCC", {"sensor_type": "climate"}, f"{_TEST_ROOT}/sensor/CCCCCCCC")
+    assert "name" not in climate["temperature"]
+    assert "name" not in climate["humidity"]
+
+    diag = _build_diagnostic_components("switch")
+    assert "name" not in diag["battery"]
+    assert "name" not in diag["signal_strength"]
+    assert diag["die_temp"]["name"] == "Chip temperature"
+    assert diag["battery_voltage"]["name"] == "Battery voltage"
 
 
 def test_signal_strength_disabled_by_default():

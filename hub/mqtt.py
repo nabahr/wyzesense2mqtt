@@ -24,6 +24,22 @@ Builders always return *new* dicts so the inject loop can safely mutate the
 component payloads (stamping in unique_id, has_entity_name, value_template)
 without corrupting any shared module-level state.
 
+Entity naming (has_entity_name)
+-------------------------------
+HA prefixes friendly names with the device name.  Discovery ``name`` rules:
+
+  * ``name: null`` — **only** the device's main feature (contact/motion
+    state, keypad alarm panel).  entity_id becomes ``binary_sensor.<device>``.
+    Leak moisture uses explicit ``"Water leak"`` / ``"Probe water leak"``
+    names instead (Zigbee-style ``…_water_leak`` entity_ids).
+  * Omit ``name`` when ``device_class`` is set — HA uses the translated class
+    name (Temperature, Humidity, Battery, Signal strength) so entity_ids are
+    ``sensor.<device>_temperature``, etc.  Do **not** use ``null`` here.
+  * Explicit short ``name`` — secondary features without a suitable class
+    label ("Water leak", "Chip temperature", config controls).
+
+Never put the device name inside the entity ``name`` field.
+
 Adding a new universal sensor entity is a one-line addition to
 _build_diagnostic_components() or _build_sensor_action_components().
 Adding a new dongle entity means editing _build_dongle_components().
@@ -143,6 +159,10 @@ def _build_state_sensor_components(sensor_mac: str, sensor: dict, mac_topic: str
     in a non-standard orientation (e.g. a contact sensor inside a doorbell
     chime box that reads 'closed' when the bell rings).  The raw MQTT payload
     from the sensor is unchanged; only the HA discovery config differs.
+
+    Naming (HA has_entity_name): ``name: null`` marks this binary_sensor as the
+    device's main feature so entity_id is ``binary_sensor.<device>``.  Secondary
+    entities (battery, etc.) must not use null — see module naming notes.
     """
     sensor_type = sensor.get("sensor_type", "unknown")
     type_meta = SENSOR_TYPES.get(sensor_type, SENSOR_TYPES["unknown"])
@@ -160,7 +180,7 @@ def _build_state_sensor_components(sensor_mac: str, sensor: dict, mac_topic: str
     return {
         "state": {
             "platform": "binary_sensor",
-            "name": None,
+            "name": None,  # main feature — inherits device name
             "device_class": device_class,
             "payload_on": payload_on,
             "payload_off": payload_off,
@@ -169,17 +189,33 @@ def _build_state_sensor_components(sensor_mac: str, sensor: dict, mac_topic: str
     }
 
 
-def _build_leak_sensor_components(sensor_mac: str, sensor: dict, mac_topic: str, probe_available: bool = True) -> dict:
-    """Components for the Wyze leak sensor (binary state + optional probe entities).
+def _build_leak_sensor_components(sensor_mac: str, sensor: dict, mac_topic: str) -> dict:
+    """Components for the Wyze leak sensor (binary state + probe + climate).
 
-    probe_available controls whether probe_state is included.  When no probe is
-    connected the probe entities are omitted rather than left permanently unavailable.
+    The extension probe entity is always registered.  When no probe is attached
+    the bridge publishes probe_state as dry/off so HA does not show Unavailable.
+    Temperature and humidity come from periodic climate (0xE8) RF events on the
+    same MAC; leak alarms (0xEA) do not carry those fields.
+
+    Naming matches common Zigbee water-leak devices: both moisture binary_sensors
+    use explicit suffixes (not ``name: null``) so entity_ids are
+    ``binary_sensor.<device>_water_leak`` and
+    ``binary_sensor.<device>_probe_water_leak``.  Temperature/humidity omit
+    ``name`` so HA derives labels from ``device_class``.
     """
     type_meta = SENSOR_TYPES["leak"]
-    components = {
+    return {
         "state": {
             "platform": "binary_sensor",
-            "name": None,
+            "name": "Water leak",
+            "device_class": type_meta["device_class"],
+            "payload_on": type_meta["state_on"],
+            "payload_off": type_meta["state_off"],
+            "json_attributes_topic": mac_topic,
+        },
+        "probe_state": {
+            "platform": "binary_sensor",
+            "name": "Probe water leak",
             "device_class": type_meta["device_class"],
             "payload_on": type_meta["state_on"],
             "payload_off": type_meta["state_off"],
@@ -187,7 +223,7 @@ def _build_leak_sensor_components(sensor_mac: str, sensor: dict, mac_topic: str,
         },
         "temperature": {
             "platform": "sensor",
-            "name": None,
+            # Omit name → HA names from device_class ("Temperature")
             "device_class": "temperature",
             "state_class": "measurement",
             "unit_of_measurement": "°C",  # leak sensors report in Celsius
@@ -196,7 +232,6 @@ def _build_leak_sensor_components(sensor_mac: str, sensor: dict, mac_topic: str,
         },
         "humidity": {
             "platform": "sensor",
-            "name": None,
             "device_class": "humidity",
             "state_class": "measurement",
             "unit_of_measurement": "%",
@@ -204,24 +239,18 @@ def _build_leak_sensor_components(sensor_mac: str, sensor: dict, mac_topic: str,
             "json_attributes_topic": mac_topic,
         },
     }
-    if probe_available:
-        components["probe_state"] = {
-            "platform": "binary_sensor",
-            "name": "Extension probe",
-            "device_class": type_meta["device_class"],
-            "payload_on": type_meta["state_on"],
-            "payload_off": type_meta["state_off"],
-            "json_attributes_topic": mac_topic,
-        }
-    return components
 
 
 def _build_climate_sensor_components(sensor_mac: str, sensor: dict, mac_topic: str) -> dict:
-    """Components for the Wyze climate (temperature/humidity) sensor."""
+    """Components for the Wyze climate (temperature/humidity) sensor.
+
+    No single main-feature entity: both readings omit ``name`` so HA derives
+    entity_ids from device_class (``sensor.<device>_temperature``,
+    ``sensor.<device>_humidity``).
+    """
     return {
         "temperature": {
             "platform": "sensor",
-            "name": None,
             "device_class": "temperature",
             "state_class": "measurement",
             "unit_of_measurement": "°F",  # climate sensors report in Fahrenheit
@@ -230,7 +259,6 @@ def _build_climate_sensor_components(sensor_mac: str, sensor: dict, mac_topic: s
         },
         "humidity": {
             "platform": "sensor",
-            "name": None,
             "device_class": "humidity",
             "state_class": "measurement",
             "unit_of_measurement": "%",
@@ -381,7 +409,7 @@ def _build_diagnostic_components(sensor_type: str) -> dict:
     components = {
         "signal_strength": {
             "platform": "sensor",
-            "name": None,
+            # Omit name → HA names from device_class ("Signal strength")
             "device_class": "signal_strength",
             "state_class": "measurement",
             "unit_of_measurement": "dBm",
@@ -412,7 +440,7 @@ def _build_diagnostic_components(sensor_type: str) -> dict:
         }
         components["battery"] = {
             "platform": "sensor",
-            "name": None,
+            # Omit name → HA names from device_class ("Battery")
             "device_class": "battery",
             "state_class": "measurement",
             "unit_of_measurement": "%",
@@ -615,6 +643,16 @@ def _build_hub_components(self_root: str, hub_id: str) -> dict:
             "payload_on": "healthy",
             "payload_off": "degraded",
         },
+        "power_cycle": {
+            "platform": "binary_sensor",
+            "name": "Power cycle needed",
+            "device_class": "problem",
+            "entity_category": "diagnostic",
+            "payload_on": "required",
+            "payload_off": "ok",
+            "state_topic": f"{self_root}/hub/{hub_id}/power_cycle",
+            "icon": "mdi:power-cycle",
+        },
         "restart": {
             "platform": "button",
             "name": "Restart",
@@ -720,6 +758,15 @@ def _build_dongle_components(self_root: str, dongle_mac: str) -> dict:
             "payload_on": "online",
             "payload_off": "offline",
             "state_topic": f"{self_root}/dongle/{dongle_mac}/status",
+        },
+        "power_cycle": {
+            "platform": "binary_sensor",
+            "name": "Power cycle needed",
+            "device_class": "problem",
+            "entity_category": "diagnostic",
+            "payload_on": "power_cycle",
+            "payload_off": "ok",
+            "state_topic": f"{self_root}/dongle/{dongle_mac}/recovery",
         },
         "scan": {
             "platform": "button",
@@ -1050,6 +1097,15 @@ def clear_dongle_topics(
         qos=QOS_STATUS,
         retain=RETAIN_STATUS,
     )
+    _publish(
+        client,
+        logger,
+        f"{cfg['self_topic_root']}/dongle/{dongle_mac}/recovery",
+        None,
+        wait=wait,
+        qos=QOS_STATUS,
+        retain=RETAIN_STATUS,
+    )
     if logger:
         logger.info(f"Cleared all dongle MQTT topics for {dongle_mac}")
 
@@ -1349,7 +1405,6 @@ class MqttGateway:
         hub_id: str,
         sensor_online: bool,
         wait: bool = True,
-        probe_available: bool = True,
     ) -> None:
         """Build and publish the device-based HA discovery payload for one sensor.
 
@@ -1382,11 +1437,7 @@ class MqttGateway:
         remove_topic = f"{cfg['self_topic_root']}/dongle/{dongle_mac}/remove"
 
         # Merge all component sources — all return fresh dicts, safe to mutate below.
-        # Pass probe_available to the leak builder so it can conditionally include probe_state.
-        if sensor_type == "leak":
-            components: dict = builder(sensor_mac, sensor, mac_topic, probe_available=probe_available)
-        else:
-            components: dict = builder(sensor_mac, sensor, mac_topic)
+        components: dict = builder(sensor_mac, sensor, mac_topic)
         components.update(_build_diagnostic_components(sensor_type))
         components.update(_build_sensor_action_components(sensor_mac, remove_topic))
         components.update(_build_sensor_config_components(sensor_mac, sensor, mac_topic))

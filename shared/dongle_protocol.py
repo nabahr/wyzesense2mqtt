@@ -706,6 +706,9 @@ MSG_CLOCK_SYNCED = "Dongle clock synchronized"
 MSG_CLOCK_NOT_YET_SYNCED = "Dongle sent event log with timestamp=0 (clock not yet synchronized)"
 MSG_CLOCK_SYNC_LOST = "Dongle clock sync lost (event log timestamp=0)"
 
+# Timestamps at or below this are not a running clock (epoch 0, or pre-2017).
+_CLOCK_OK_EPOCH = 1_500_000_000
+
 
 class Dongle:
     """Manages the USB HID connection to the WyzeSense bridge dongle."""
@@ -726,7 +729,10 @@ class Dongle:
         self._thread = threading.Thread(target=self._worker, name="dongle-worker", daemon=True)
         self._event_handler = event_handler
         self._last_exception: Exception | None = None
-        # Set True after a successful NOTIFY_SYNC_TIME reply; cleared on sync loss.
+        self._cmd_lock = threading.RLock()
+        # True after a sync reply or any non-zero dongle timestamp. This dongle
+        # often never sends NOTIFY_SYNC_TIME once it already has a clock, so a
+        # later timestamp of 0 is only "sync lost" if this has been set.
         self.clock_synced = False
 
         self._handlers: dict = {
@@ -755,6 +761,8 @@ class Dongle:
             _logger.warning("Short alarm packet: %s", bytes_to_hex(pkt.payload))
             return
         event = SensorEvent.from_packet(pkt.payload)
+        if event.timestamp > _CLOCK_OK_EPOCH:
+            self._note_good_clock()
         self._event_handler(self, event)
 
     def _on_sensor_alarm2(self, pkt: Packet) -> None:
@@ -764,13 +772,23 @@ class Dongle:
         event = SensorEvent.from_packet_v2(pkt.payload)
         self._event_handler(self, event)
 
+    def _note_good_clock(self) -> None:
+        """Latch that the dongle clock has been seen running.
+
+        The first observation notifies the bridge. Later good timestamps are quiet.
+        """
+        if self.clock_synced:
+            return
+        self.clock_synced = True
+        _logger.info("Dongle clock observed synchronized")
+        self._event_handler(self, MSG_CLOCK_SYNCED)
+
     def _on_sync_time(self, pkt: Packet) -> None:
         ack = Packet.sync_time_ack()
         self._send_packet(ack)
-        self.clock_synced = True
         epoch_ms = struct.unpack(">Q", ack.payload)[0]
-        _logger.debug("Dongle time sync reply sent (epoch_ms=%s)", epoch_ms)
-        self._event_handler(self, MSG_CLOCK_SYNCED)
+        _logger.info("Dongle time sync reply sent (epoch_ms=%s)", epoch_ms)
+        self._note_good_clock()
 
     def _on_event_log(self, pkt: Packet) -> None:
         assert len(pkt.payload) >= 9
@@ -785,6 +803,8 @@ class Dongle:
                 _logger.debug("Dongle event log timestamp=0 (clock not yet synchronized)")
                 self._event_handler(self, MSG_CLOCK_NOT_YET_SYNCED)
             return
+        if ts > _CLOCK_OK_EPOCH * 1000:
+            self._note_good_clock()
         tm = datetime.datetime.fromtimestamp(ts / 1000.0)
         _logger.debug("Dongle log: time=%s, data=%s", tm.isoformat(), bytes_to_hex(msg))
 
@@ -863,13 +883,14 @@ class Dongle:
     # ------------------------------------------------------------------
 
     def _do_command(self, pkt: Packet, handler, timeout: int = _CMD_TIMEOUT) -> None:
-        done = threading.Event()
-        old = self._set_handler(pkt.cmd + 1, lambda p: handler(p, done))
-        self._send_packet(pkt)
-        if not done.wait(timeout):
+        with self._cmd_lock:
+            done = threading.Event()
+            old = self._set_handler(pkt.cmd + 1, lambda p: handler(p, done))
+            self._send_packet(pkt)
+            if not done.wait(timeout):
+                self._set_handler(pkt.cmd + 1, old)
+                raise TimeoutError("Dongle command timed out")
             self._set_handler(pkt.cmd + 1, old)
-            raise TimeoutError("Dongle command timed out")
-        self._set_handler(pkt.cmd + 1, old)
 
     def _do_simple_command(self, pkt: Packet, timeout: int = _CMD_TIMEOUT) -> Packet:
         ctx = self._CmdContext(result=None)
@@ -988,6 +1009,16 @@ class Dongle:
     def list(self) -> list[str]:
         """Return the list of sensor MACs currently paired with the dongle."""
         return self._get_sensors()
+
+    def ping(self) -> None:
+        """Ask the dongle for its sensor count.
+
+        Raises TimeoutError when the dongle does not answer. A running clock
+        is not required; this only checks that the USB protocol still responds.
+        """
+        resp = self._do_simple_command(Packet.get_sensor_count(), timeout=self._CMD_TIMEOUT)
+        if resp is None or len(resp.payload) != 1:
+            raise TimeoutError("Dongle ping returned no sensor count")
 
     def scan(self, timeout: int = 60) -> tuple[str, str, str] | None:
         """Scan for a new sensor to pair.  Blocks up to *timeout* seconds.

@@ -61,11 +61,15 @@ services:
     volumes:
       - "${VOL_DATA:-./data}:/app/data"
     #   - "${VOL_DEV_WS2M_DONGLES:-/dev/ws2m-dongles}:/dev/ws2m-dongles"  # udev rule
+    #   - /dev/bus/usb:/dev/bus/usb  # lets the hub USB-reset a wedged dongle
 
     # Uncomment when using the example udev rule in order to access hardware via
     # the volume bind mount. Grants read, write, modify access to HIDRAW devices.
     # NOTE: the hidraw major number (239 below) is dynamically allocated by the
     # kernel — verify yours with `ls -l /dev/hidraw0` on the host and adjust.
+    # Major 189 is usbdev. Include it together with the /dev/bus/usb mount so a
+    # wedged dongle can be reset without cutting power to the host.
     #
     # device_cgroup_rules:
     #   - 'c 239:* rwm'
+    #   - 'c 189:* rwm'

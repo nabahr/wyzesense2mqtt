@@ -789,24 +789,12 @@ def test_diagnostic_components_include_die_temp():
     assert components["die_temp"]["enabled_by_default"] is False
 
 
-def test_leak_components_include_probe_state_when_probe_available():
-    """probe_state entity is included when probe_available=True (default)."""
+def test_leak_components_always_include_probe_state():
+    """probe_state entity is always included; detached probes publish dry/off."""
     import mqtt as mqtt_module
 
-    components = mqtt_module._build_leak_sensor_components(
-        "DDDDDDDD", {}, "wyzesense2mqtt/DDDDDDDD", probe_available=True
-    )
+    components = mqtt_module._build_leak_sensor_components("DDDDDDDD", {}, "wyzesense2mqtt/DDDDDDDD")
     assert "probe_state" in components
-
-
-def test_leak_components_exclude_probe_state_when_no_probe():
-    """probe_state entity is omitted when probe_available=False."""
-    import mqtt as mqtt_module
-
-    components = mqtt_module._build_leak_sensor_components(
-        "DDDDDDDD", {}, "wyzesense2mqtt/DDDDDDDD", probe_available=False
-    )
-    assert "probe_state" not in components
     assert "state" in components
     assert "temperature" in components
     assert "humidity" in components
@@ -930,4 +918,24 @@ def test_event_log_ts0_after_sync_emits_sync_lost():
     dongle._on_event_log(Packet(Packet.NOTIFY_EVENT_LOG, payload))
 
     handler.assert_called_once_with(dongle, MSG_CLOCK_SYNC_LOST)
+    assert dongle.clock_synced is False
+
+
+def test_sensor_timestamp_arms_sync_lost_detection():
+    """A real sensor timestamp proves the clock. A later zero event log is a loss,
+    even when the dongle never sent NOTIFY_SYNC_TIME."""
+    import struct
+
+    from conftest import make_alarm_payload
+    from dongle_protocol import MSG_CLOCK_SYNC_LOST, MSG_CLOCK_SYNCED, Packet
+
+    events = []
+    dongle = _make_dongle_for_clock_handlers(lambda _dongle, event: events.append(event))
+    dongle._on_sensor_alarm(Packet(Packet.NOTIFY_SENSOR_ALARM, make_alarm_payload()))
+    assert dongle.clock_synced is True
+    assert MSG_CLOCK_SYNCED in events
+
+    payload = struct.pack(">QB", 0, 0) + b"x"
+    dongle._on_event_log(Packet(Packet.NOTIFY_EVENT_LOG, payload))
+    assert MSG_CLOCK_SYNC_LOST in events
     assert dongle.clock_synced is False
